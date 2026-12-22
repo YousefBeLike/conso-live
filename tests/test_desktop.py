@@ -29,7 +29,7 @@ class Desktop(unittest.TestCase):
         with open(os.path.join(project, 'S.jsonl'), 'w') as f:
             f.write(json.dumps({'timestamp': iso(now - 60), 'message': {
                 'id': 'a', 'model': 'claude-opus-5', 'usage': {'input_tokens': 900, 'output_tokens': 100}}}) + '\n')
-        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CONFIG_DIR', 'XDG_CACHE_HOME')}
+        env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_CONFIG_DIR', 'XDG_CACHE_HOME', 'XDG_DATA_HOME')}
         self.server = subprocess.Popen([sys.executable, '-I', SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        text=True, env=dict(env, HOME=home.name))
         self.addCleanup(self.server.stdout.close)

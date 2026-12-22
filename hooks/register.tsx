@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Color, EngineInterface, Register, SessionMeasureInput, SessionUsage, Timer } from 'claude-code'
 
-import type { Calibration, Limit, Live, Snapshot, Totals, Wide } from '../types'
+import type { Calibration, History, Limit, Live, Snapshot, Totals, Wide } from '../types'
 
 const PANE = 'conso-live'
 const TITLE = 'Conso Claude'
@@ -27,11 +27,8 @@ const STALE_MS = 10 * 60_000
 const snapshot = atom({ plugin: 'conso-live', key: 'snapshot' } as const, null, {
   shape: 'snapshot-2',
 })
-const totals = atom(
-  { plugin: 'conso-live', key: 'totals' } as const,
-  { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 },
-  { shape: 'totals-2' },
-)
+const NOTHING: Totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 }
+const totals = atom({ plugin: 'conso-live', key: 'totals' } as const, NOTHING, { shape: 'totals-3' })
 const live = atom({ plugin: 'conso-live', key: 'live' } as const, { estimate: 0, rate: 0, streams: 0 }, {
   shape: 'live-1',
 })
@@ -48,11 +45,14 @@ const IDLE_WIDE: Wide = {
   accountSlope: null,
   localSpanRate: null,
   accountError: null,
+  history: null,
   isRunning: false,
   runner: '',
 }
-const wide = atom({ plugin: 'conso-live', key: 'wide' } as const, IDLE_WIDE, { shape: 'wide-4' })
+const wide = atom({ plugin: 'conso-live', key: 'wide' } as const, IDLE_WIDE, { shape: 'wide-5' })
 const now = atom({ plugin: 'conso-live', key: 'now' } as const, 0)
+
+const WINDOW_MS = { five_hour: 5 * 3600_000, seven_day: 7 * 86400_000 }
 
 const LABELS: Record<string, string> = {
   five_hour: 'Fenêtre 5 h',
@@ -63,7 +63,7 @@ const LABELS: Record<string, string> = {
   extra_usage: 'Crédits supplémentaires',
 }
 
-const PARTS: { key: keyof Omit<Totals, 'requests'>; label: string; color: Color }[] = [
+const PARTS: { key: Part; label: string; color: Color }[] = [
   { key: 'output', label: 'Sortie (générés)', color: 'claude' },
   { key: 'input', label: 'Entrée', color: 'success' },
   { key: 'cacheWrite', label: 'Cache écrit', color: 'merged' },
@@ -79,6 +79,22 @@ const toSnapshot = (u: SessionUsage | SessionMeasureInput, limitsAt?: number): S
   costUsd: u.cost?.usd,
 })
 
+type Part = keyof typeof PART_HEX
+
+// The discussion's cost since it began. Claude Code's own figure misses what
+// came before a crash, the transcripts what they were never given: since the
+// last figure saved, the larger of the two is right.
+const costOf = (t: Totals, snap: Snapshot | null) =>
+  t.closedCost === undefined
+    ? snap?.costUsd
+    : t.closedCost + Math.max(t.openCost ?? 0, (snap?.costUsd ?? 0) - (t.baseCost ?? 0))
+
+const dollars = (usd: number) => `${usd >= 1000 ? full(usd) : usd.toFixed(2).replace('.', ',')} $`
+const day = (at: number) =>
+  new Date(at).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', ...(Date.now() - at > 300 * 86400_000 ? { year: 'numeric' } : {}) })
+const moment = (at: number) =>
+  new Date(at).toLocaleString('fr-FR', { weekday: 'short', hour: '2-digit', minute: '2-digit' }).replace(',', '')
+
 const sumTokens = (t: Totals) => t.input + t.output + t.cacheRead + t.cacheWrite
 
 // The band's donuts are drawn as images on the desktop, where theme names do
@@ -92,7 +108,7 @@ const HUES: Record<string, { hex: string; theme: Color }> = {
   seven_day_sonnet: { hex: '#5FA8A0', theme: 'ide' },
   context: { hex: '#8CAF6E', theme: 'success' },
 }
-const PART_HEX: Record<keyof Omit<Totals, 'requests'>, string> = {
+const PART_HEX: Record<'output' | 'input' | 'cacheWrite' | 'cacheRead', string> = {
   output: '#D97757',
   input: '#8CAF6E',
   cacheWrite: '#9C8AD1',
@@ -346,7 +362,16 @@ async function watch($: EngineInterface, runner: string, id: string) {
             cacheWrite: Number(reading.cacheWrite) || 0,
             requests: Number(reading.requests) || 0,
           }
-          await update($, totals, t => (sumTokens(whole) > sumTokens(t) ? whole : t))
+          await update($, totals, t => ({
+            ...(sumTokens(whole) > sumTokens(t) ? whole : t),
+            since: typeof reading.since === 'number' ? reading.since * 1000 : undefined,
+            closedCost: Number(reading.closedCost) || 0,
+            openCost: Number(reading.openCost) || 0,
+            baseCost: Number(reading.baseCost) || 0,
+          }))
+        } else if (reading.t === 'all') {
+          const { tokens, cost, since, discussions, today, month } = reading as unknown as History
+          await update($, wide, w => ({ ...w, history: { tokens, cost, since: since * 1000, discussions, today, month } }))
         } else if (reading.t === 'local') {
           await update($, wide, w => ({
             ...w,
@@ -428,7 +453,7 @@ export const register: Register = on => {
   // After /clear another discussion begins, with no `session.start`.
   on('classic.SessionStart', async ($, e, next) => {
     if (e.source === 'clear') {
-      await update($, totals, () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 }))
+      await update($, totals, () => NOTHING)
       anchors.clear()
       await refresh($)
       void running?.return().catch(() => undefined)
@@ -463,6 +488,7 @@ export const register: Register = on => {
           // Counted for good now: its estimate must not add to it.
           stream.chars = 0
           void update($, totals, (t: Totals) => ({
+            ...t,
             input: t.input + u.input_tokens,
             output: t.output + u.output_tokens,
             cacheRead: t.cacheRead + u.cache_read_input_tokens,
@@ -504,6 +530,7 @@ export const register: Register = on => {
     const isStreaming = l.streams > 0
     const parts = { ...t, output: t.output + l.estimate }
     const total = sumTokens(parts)
+    const cost = costOf(t, snap)
     const pcRate = w.localTotal + l.rate
     const latest = latestLimits(snap, w)
     const isStale = latest.at !== null && at - latest.at > STALE_MS
@@ -548,7 +575,7 @@ export const register: Register = on => {
           ),
           isStreaming ? '● Discussion, en direct' : 'Discussion',
           full(total),
-          isStreaming ? `+${full(l.estimate)} · ${full(l.rate)} tok/s` : 'tokens',
+          isStreaming ? `+${full(l.estimate)} · ${full(l.rate)} tok/s` : cost !== undefined ? `tokens · ${dollars(cost)}` : 'tokens',
         )}
 
         {limits.map(lim => {
@@ -603,6 +630,7 @@ export const register: Register = on => {
     const isStreaming = l.streams > 0
     const parts = { ...t, output: t.output + l.estimate }
     const total = sumTokens(parts)
+    const cost = costOf(t, snap)
     // This session's response streams before its transcript has it: added live.
     const pcTotal = w.localTotal + l.rate
     const pcOutput = w.localOutput + l.rate
@@ -717,8 +745,13 @@ export const register: Register = on => {
                 <Text size="footnote" color={isStreaming ? 'claude' : undefined} dimColor={!isStreaming} tabular>
                   {isStreaming
                     ? `+${full(l.estimate)} en cours · ${full(l.rate)} tok/s${l.streams > 1 ? ` · ${l.streams} flux` : ''}`
-                    : `${t.requests} requête${t.requests > 1 ? 's' : ''}${snap?.costUsd !== undefined ? ` · ${snap.costUsd.toFixed(2).replace('.', ',')} $ équivalent API` : ''}`}
+                    : `${full(t.requests)} requête${t.requests > 1 ? 's' : ''}${cost !== undefined ? ` · ${dollars(cost)} équivalent API` : ''}`}
                 </Text>
+                {t.since !== undefined && (
+                  <Text size="caption" dimColor>
+                    depuis sa création, le {day(t.since)}
+                  </Text>
+                )}
               </Box>
             </Box>
             {PARTS.map(p =>
@@ -811,10 +844,13 @@ export const register: Register = on => {
             <Box flexDirection="column" marginY={1}>
               {(['five_hour', 'seven_day'] as const).map(kind => {
                 const figures = w.windows[kind]
+                // The week runs from its reset, not from Monday: say since when.
+                const resetsAt = limits.find(lim => lim.kind === kind)?.resetsAt
+                const since = resetsAt ? ` depuis ${moment(Date.parse(resetsAt) - WINDOW_MS[kind])}` : ''
                 return line(
                   <Text size="footnote">
                     <Text color={HUES[kind]?.theme}>● </Text>
-                    <Text dimColor>{kind === 'five_hour' ? 'Consommé, fenêtre 5 h' : 'Consommé, semaine'}</Text>
+                    <Text dimColor>{(kind === 'five_hour' ? 'Fenêtre 5 h' : 'Semaine') + since}</Text>
                   </Text>,
                   <Text size="footnote" tabular>
                     {figures ? full(figures.total) : '–'}
@@ -823,6 +859,25 @@ export const register: Register = on => {
                 )
               })}
             </Box>
+            {w.history && (
+              <Box flexDirection="column" marginBottom={1}>
+                {(
+                  [
+                    ["Aujourd'hui", w.history.today],
+                    ['30 derniers jours', w.history.month],
+                    [`Depuis le ${day(w.history.since)}`, [w.history.tokens, w.history.cost]],
+                  ] as const
+                ).map(([label, [tokens, usd]]) =>
+                  line(
+                    label,
+                    <Text size="footnote" tabular>
+                      {short(tokens)}
+                      <Text dimColor> · {dollars(usd)}</Text>
+                    </Text>,
+                  ),
+                )}
+              </Box>
+            )}
             {line(
               <Text size="footnote" weight="medium">
                 Compte entier

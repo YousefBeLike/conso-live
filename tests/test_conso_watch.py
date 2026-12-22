@@ -26,6 +26,8 @@ class Watch(unittest.TestCase):
         w.PROJECTS = os.path.join(self.root, 'projects')
         w.CACHE_DIR = self.root
         w.CACHE, w.LOCK, w.ENGINE = (os.path.join(self.root, n) for n in ('limits.json', 'limits.lock', 'engine.json'))
+        w.DATA_DIR = self.root
+        w.LEDGER, w.LEDGER_LOCK = (os.path.join(self.root, n) for n in ('ledger.json', 'ledger.lock'))
         w.CREDENTIALS = os.path.join(self.root, 'credentials.json')
         w.save(w.CREDENTIALS, {'claudeAiOauth': {'accessToken': 'test'}})
         self.lines = []
@@ -68,8 +70,65 @@ class Watch(unittest.TestCase):
         self.write('p/S.jsonl', self.now, 'b', 2000)  # a second block of the same response
         self.write('p/S/subagents/x.jsonl', self.now, 'c', 300)
         self.write('p/other.jsonl', self.now, 'd', 9999)
-        reading = self.watcher('S')[0].session_reading()
+        reading = self.watcher('S')[0].tally.reading()
         self.assertEqual((reading['input'], reading['requests']), (3300, 3))
+
+    def saved(self, path, dollars, tokens, session='S'):
+        """The figure Claude Code writes in a transcript as it closes."""
+        with open(os.path.join(self.w.PROJECTS, path), 'a') as f:
+            f.write(json.dumps({'type': 'cost-state', 'sessionId': session, 'totalCostUSD': dollars, 'modelUsage': {
+                'claude-opus-5': {'inputTokens': tokens, 'costUSD': dollars}}}, separators=(',', ':')) + '\n')
+
+    def test_a_cost_is_the_list_price_of_each_kind_of_token(self):
+        usage = {'input_tokens': 10**6, 'output_tokens': 10**6, 'cache_read_input_tokens': 10**6,
+                 'cache_creation_input_tokens': 2 * 10**6, 'cache_creation': {'ephemeral_1h_input_tokens': 10**6}}
+        cost = self.w.Response('a', 0, 'S', 'claude-opus-5-6[1m]', usage).cost()
+        self.assertAlmostEqual(cost, 4 + 20 + 0.2 + 5 + 8)
+
+    def test_the_better_of_two_counts_is_kept(self):
+        self.write('p/S.jsonl', self.now - 900, 'a', 990)
+        self.saved('p/S.jsonl', 1.0, 5000)      # it saw calls the transcript lacks
+        self.write('p/S.jsonl', self.now - 600, 'b', 1990)  # then crashed: b was never saved
+        self.write('p/S.jsonl', self.now - 300, 'c', 90)
+        self.saved('p/S.jsonl', 1.1, 5100)
+        reading = self.watcher('S')[0].tally.reading()
+        self.assertEqual(reading['input'], 5000 + 2080)
+        self.assertEqual(reading['baseCost'], 1.1)
+
+    def test_the_ledger_outlives_the_transcripts(self):
+        self.write('p/S.jsonl', self.now - 30 * 86400, 'a', 990)
+        self.write('p/S.jsonl', self.now, 'b', 1990)
+        self.w.Ledger(self.watcher()[0]).step()
+        self.assertEqual(self.last('all')['tokens'], 3000)
+        os.remove(os.path.join(self.w.PROJECTS, 'p/S.jsonl'))
+        local = self.watcher('S')[0]
+        self.assertEqual((local.tally.reading()['input'], local.tally.reading()['requests']), (2980, 2))
+        self.lines.clear()
+        self.w.Ledger(local).step()
+        self.assertEqual((self.last('all')['tokens'], self.last('all')['today'][0]), (3000, 2000))
+        self.write('p/S.jsonl', self.now, 'c', 490)  # taken up again: added to what was kept
+        self.w.Ledger(local).step()
+        self.assertEqual(self.last('all')['tokens'], 3500)
+
+    def test_a_ledger_that_cannot_be_read_is_set_aside(self):
+        with open(self.w.LEDGER, 'w') as f:
+            f.write('{"sess')
+        self.write('p/S.jsonl', self.now, 'a', 990)
+        self.w.Ledger(self.watcher()[0]).step()
+        self.assertEqual(self.last('all')['tokens'], 1000)
+        self.assertTrue([n for n in os.listdir(self.root) if n.endswith('.broken')])
+
+    def test_a_compaction_beside_the_transcript_counts(self):
+        self.write('p/S.jsonl', self.now, 'a', 990)
+        path = os.path.join(self.w.PROJECTS, 'p/S/subagents/model-calls')
+        os.makedirs(path)
+        with open(os.path.join(path, 'calls.jsonl.record'), 'w') as f:
+            for call in ({'sent': {'model': 'claude-opus-5'}}, {'came': {'requestId': 'r', 'usage': {'input_tokens': 500}}}):
+                f.write(json.dumps({'timestamp': iso(self.now), 'sessionId': 'S',
+                                    'attachment': {'type': 'model_call', **call}}) + '\n')
+        local = self.watcher('S')[0]
+        self.assertEqual(local.tally.reading()['input'], 1490)
+        self.assertEqual(sum(e[1] for e in local.events), 1500)
 
     def test_what_left_the_week_is_not_kept(self):
         self.write('p/S.jsonl', self.now - 8 * 86400, 'a', 1000)
@@ -88,7 +147,7 @@ class Watch(unittest.TestCase):
         with open(path, 'a') as f:
             f.write(whole[40:])
         local.read()
-        self.assertEqual(local.session_reading()['input'], 1000)
+        self.assertEqual(local.tally.reading()['input'], 1000)
 
     def test_a_window_is_weighed_at_the_time_of_its_reading(self):
         self.write('p/S.jsonl', self.now - 3600, 'a', 990)

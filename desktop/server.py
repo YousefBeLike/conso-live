@@ -18,7 +18,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 UI = 'ui://conso-live/widget.html'
 UI_MIME = 'text/html;profile=mcp-app'
-VERSION = '0.8.0'
+VERSION = '0.9.0'
 PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 REST = 60.0           # seconds without a request before the readings pause
 FIRST = 8.0           # seconds the first request waits for the week to be read
@@ -78,7 +78,8 @@ class Readings:
         # Afresh each time: after a rest the transcripts have moved on.
         local = watch.Local()
         account = watch.Account(local)
-        checked = 0.0
+        ledger = watch.Ledger(local)
+        checked = kept = 0.0
         while True:
             now = time.time()
             with self.lock:
@@ -95,6 +96,13 @@ class Readings:
             except Exception as error:  # a bad file must not end the readings
                 self.take({'t': 'account', 'error': type(error).__name__})
             self.is_first.set()
+            if now - kept >= watch.KEEP:
+                kept = now
+                try:
+                    os.makedirs(watch.DATA_DIR, exist_ok=True)
+                    ledger.step()
+                except Exception:  # the limits do without the ledger
+                    pass
             time.sleep(0.2)
 
     def reading(self, now):

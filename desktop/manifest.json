@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "conso-live",
   "display_name": "Conso live",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Ta consommation Claude en direct dans une discussion : limites 5 h et semaine, en pourcentage et en tokens",
   "author": { "name": "YousefBeLike", "url": "https://github.com/YousefBeLike" },
   "repository": { "type": "git", "url": "https://github.com/YousefBeLike/conso-live" },

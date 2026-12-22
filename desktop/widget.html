@@ -228,7 +228,7 @@ new IntersectionObserver(entries => { isSeen = entries.at(-1).isIntersecting }).
 async function start() {
   const host = await request('ui/initialize', {
     protocolVersion: '2026-01-26',
-    appInfo: { name: 'conso-live', version: '0.8.0' },
+    appInfo: { name: 'conso-live', version: '0.9.0' },
     appCapabilities: { availableDisplayModes: ['inline', 'pip', 'fullscreen'] },
   })
   applyContext(host.hostContext)

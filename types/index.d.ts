@@ -16,6 +16,24 @@ export type Totals = {
   cacheRead: number
   cacheWrite: number
   requests: number
+  // When the discussion began (ms); absent until its transcript is read.
+  since?: number
+  // Its cost in dollars: up to the last figure Claude Code saved, then since;
+  // and that saved figure, which `Snapshot.costUsd` goes on from.
+  closedCost?: number
+  openCost?: number
+  baseCost?: number
+}
+
+// Every discussion of this machine, from the ledger kept on disk.
+export type History = {
+  tokens: number
+  cost: number
+  since: number
+  discussions: number
+  // Tokens and dollars.
+  today: [number, number]
+  month: [number, number]
 }
 
 export type Live = {
@@ -50,6 +68,7 @@ export type Wide = {
   localSpanRate: number | null
   // Why the endpoint's last answer failed; `accountAt` says how old the limits are.
   accountError: string | null
+  history: History | null
   isRunning: boolean
   // The watcher now running, so one that ended late cannot mark it stopped.
   runner: string

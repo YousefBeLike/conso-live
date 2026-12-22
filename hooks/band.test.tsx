@@ -89,7 +89,7 @@ test('the details pane draws its sections with donuts', async ($, on) => {
 
 const line = (value: unknown) => ({ stream: 'stdout' as const, text: `${JSON.stringify(value)}\n` })
 const whole = (id: string, input: number) =>
-  line({ t: 'session', id, input, output: 0, cacheRead: 0, cacheWrite: 0, requests: 3 })
+  line({ t: 'session', id, input, output: 0, cacheRead: 0, cacheWrite: 0, requests: 3, since: 1793352485, closedCost: 20, openCost: 1.5, baseCost: 18 })
 
 test('a resumed discussion keeps its total, and /clear starts another', async ($, on) => {
   let id = 'S1'
@@ -111,6 +111,7 @@ test('a resumed discussion keeps its total, and /clear starts another', async ($
     const session = e.argv.at(-1) ?? ''
     asked.push(session)
     yield line({ t: 'hello', engine: '/cache/engine.json' })
+    yield line({ t: 'all', tokens: 7_360_000_000, cost: 2565.7, since: 1792053374, discussions: 20, today: [83_000_000, 48.1], month: [481_000_000, 203.2] })
     yield whole(session, session === 'S1' ? 46_000_000 : 1_200)
     await new Promise(() => undefined)
     return { value: { code: 0, signal: null } }
@@ -119,6 +120,13 @@ test('a resumed discussion keeps its total, and /clear starts another', async ($
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /^46 000 000$/ })).toBeTruthy()
+
+  // Its cost goes on from the last figure saved, and the pane has the history.
+  expect(await ui.find({ type: 'Text', text: /21,50 \$/ })).toBeTruthy()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: /depuis sa création, le 30 oct/ })).toBeTruthy()
+  expect(await pane.find({ type: 'Text', text: /48,10 \$/ })).toBeTruthy()
+  await pane.unmount()
 
   // The engine's limits are shared, but not one whose window is over.
   await $.session.measure({
