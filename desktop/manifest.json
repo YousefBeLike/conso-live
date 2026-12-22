@@ -1,0 +1,21 @@
+{
+  "manifest_version": "0.3",
+  "name": "conso-live",
+  "display_name": "Conso live",
+  "version": "0.8.0",
+  "description": "Ta consommation Claude en direct dans une discussion : limites 5 h et semaine, en pourcentage et en tokens",
+  "author": { "name": "YousefBeLike", "url": "https://github.com/YousefBeLike" },
+  "repository": { "type": "git", "url": "https://github.com/YousefBeLike/conso-live" },
+  "homepage": "https://github.com/YousefBeLike/conso-live",
+  "license": "MIT",
+  "icon": "icon.png",
+  "server": {
+    "type": "python",
+    "entry_point": "server.py",
+    "mcp_config": { "command": "python3", "args": ["-I", "${__dirname}/server.py"] }
+  },
+  "tools": [
+    { "name": "conso", "description": "Affiche la consommation Claude en direct" }
+  ],
+  "compatibility": { "platforms": ["darwin", "linux"], "runtimes": { "python": ">=3.8" } }
+}

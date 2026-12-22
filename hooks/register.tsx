@@ -18,13 +18,14 @@ const MAX_WEIGHT = 40
 const TRUSTED_PERCENT = 5
 // Seconds before a watcher that stopped is started again, doubling up to the last.
 const RESTART_S = [2, 5, 15, 60]
-// The account is read once a minute: past this, its reading is called stale.
-const STALE_MS = 3 * 60_000
+// Limits come with every response, and every five minutes at rest: past this,
+// their age is shown.
+const STALE_MS = 10 * 60_000
 
 // Change a tag when its value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const snapshot = atom({ plugin: 'conso-live', key: 'snapshot' } as const, null, {
-  shape: 'snapshot-1',
+  shape: 'snapshot-2',
 })
 const totals = atom(
   { plugin: 'conso-live', key: 'totals' } as const,
@@ -50,7 +51,7 @@ const IDLE_WIDE: Wide = {
   isRunning: false,
   runner: '',
 }
-const wide = atom({ plugin: 'conso-live', key: 'wide' } as const, IDLE_WIDE, { shape: 'wide-3' })
+const wide = atom({ plugin: 'conso-live', key: 'wide' } as const, IDLE_WIDE, { shape: 'wide-4' })
 const now = atom({ plugin: 'conso-live', key: 'now' } as const, 0)
 
 const LABELS: Record<string, string> = {
@@ -59,6 +60,7 @@ const LABELS: Record<string, string> = {
   seven_day_opus: 'Semaine Opus',
   seven_day_sonnet: 'Semaine Sonnet',
   spend_limit: 'Limite de dépense',
+  extra_usage: 'Crédits supplémentaires',
 }
 
 const PARTS: { key: keyof Omit<Totals, 'requests'>; label: string; color: Color }[] = [
@@ -68,7 +70,8 @@ const PARTS: { key: keyof Omit<Totals, 'requests'>; label: string; color: Color 
   { key: 'cacheRead', label: 'Cache lu', color: 'ide' },
 ]
 
-const toSnapshot = (u: SessionUsage | SessionMeasureInput): Snapshot => ({
+const toSnapshot = (u: SessionUsage | SessionMeasureInput, limitsAt?: number): Snapshot => ({
+  limitsAt,
   limits: u.rateLimits.map(l => ({ kind: l.kind, percentUsed: l.percentUsed, resetsAt: l.resetsAt })),
   contextTokens: u.context.tokens,
   contextWindow: u.context.window,
@@ -77,7 +80,6 @@ const toSnapshot = (u: SessionUsage | SessionMeasureInput): Snapshot => ({
 })
 
 const sumTokens = (t: Totals) => t.input + t.output + t.cacheRead + t.cacheWrite
-
 
 // The band's donuts are drawn as images on the desktop, where theme names do
 // not reach. Each measure has a hue of its own, calm on the light and the dark
@@ -133,7 +135,22 @@ const donutSvg = (segments: Segment[], size = DONUT * 2, stroke = 7) => {
   )
 }
 
-// A limit in tokens: this machine's count is live, the percent a minute old
+// The limits to show and when they were read: the shared reading, unless this
+// session got newer ones that no watcher has folded in.
+const latestLimits = (snap: Snapshot | null, w: Wide): { limits: Limit[]; at: number | null } => {
+  const own = snap?.limits ?? []
+  if (!w.accountLimits) return { limits: own, at: snap?.limitsAt ?? null }
+  if (own.length === 0 || (snap?.limitsAt ?? 0) <= (w.accountAt ?? 0)) return { limits: w.accountLimits, at: w.accountAt }
+  const others = w.accountLimits.filter(lim => !own.some(o => o.kind === lim.kind))
+  return { limits: [...own, ...others], at: snap?.limitsAt ?? null }
+}
+
+const labelOf = (lim: Limit) => lim.label ?? LABELS[lim.kind] ?? lim.kind
+
+// 46 %, or 46,5 % where the reading has a decimal.
+const pct = (n: number) => `${String(Math.round(n * 10) / 10).replace('.', ',')} %`
+
+// A limit in tokens: this machine's count is live, the percent minutes old
 // at most, so the larger of the two is the better reading of what is used.
 const inTokens = (lim: Limit, calib: Calibration, w: Wide) => {
   const cal = calib[lim.kind]
@@ -150,10 +167,10 @@ const short = (n: number) =>
   n >= 1_000_000_000
     ? `${(n / 1_000_000_000).toFixed(2).replace('.', ',')} Md`
     : n >= 1_000_000
-    ? `${(n / 1_000_000).toFixed(2).replace('.', ',')} M`
-    : n >= 10_000
-      ? `${Math.round(n / 1_000)} k`
-      : full(n)
+      ? `${(n / 1_000_000).toFixed(2).replace('.', ',')} M`
+      : n >= 10_000
+        ? `${Math.round(n / 1_000)} k`
+        : full(n)
 
 const fmtReset = (resetsAt: string, at: number) => {
   const left = Math.max(0, new Date(resetsAt).getTime() - at)
@@ -167,7 +184,7 @@ const fmtReset = (resetsAt: string, at: number) => {
 // starts again from zero, before the account is read anew.
 const current = (lim: Limit, at: number): Limit & { isReset: boolean } =>
   lim.resetsAt && new Date(lim.resetsAt).getTime() <= at
-    ? { kind: lim.kind, percentUsed: 0, isReset: true }
+    ? { kind: lim.kind, label: lim.label, percentUsed: 0, isReset: true }
     : { ...lim, isReset: false }
 
 const ago = (ms: number) => {
@@ -177,10 +194,12 @@ const ago = (ms: number) => {
 
 const refresh = async ($: EngineInterface) => {
   const usage = await $.session.usage()
-  await update($, snapshot, () => toSnapshot(usage))
+  // Not a new reading of the limits: their time stays the last response's.
+  await update($, snapshot, old => toSnapshot(usage, old?.limitsAt))
   await update($, now, () => Date.now())
 }
 
+// `startedAt` is the first token's time, 0 before it: waiting is not generating.
 type Stream = { chars: number; startedAt: number }
 
 // The responses streaming now, by turn, step and loop.
@@ -196,10 +215,15 @@ function liveNow(): Live {
   let rate = 0
   for (const s of streams.values()) {
     chars += s.chars
-    const seconds = (at - s.startedAt) / 1000
+    const seconds = s.startedAt > 0 ? (at - s.startedAt) / 1000 : 0
     if (seconds > 0.3) rate += s.chars / CHARS_PER_TOKEN / seconds
   }
   return { estimate: chars / CHARS_PER_TOKEN, rate, streams: streams.size }
+}
+
+const grow = (stream: Stream, text: string) => {
+  if (stream.startedAt === 0) stream.startedAt = Date.now()
+  stream.chars += text.length
 }
 
 function frame($: EngineInterface, isForced = false) {
@@ -248,16 +272,37 @@ async function calibrate($: EngineInterface, limits: Limit[]) {
   await $.store.set('calibration', next)
 }
 
+// Where the watcher takes the limits this session gets with its responses.
+let enginePath: string | null = null
+
+// Hands this session's limits to every session's watcher; a window whose
+// reset has passed is no reading of the new one.
+async function share($: EngineInterface, limits: Limit[], at: number) {
+  const standing = limits.filter(lim => current(lim, at).isReset === false)
+  if (enginePath === null || standing.length === 0) return
+  await $.fs.write(enginePath, JSON.stringify({ at: at / 1000, limits: standing }))
+}
+
+// The watcher running, to end it when the session's id changes.
+let running: { return: (value?: never) => Promise<unknown> } | null = null
+let isSupervised = false
+
 // Keeps scripts/conso-watch.py running for as long as the module is loaded,
 // starting it again whenever it stops.
 async function supervise($: EngineInterface) {
   const runner = `${Date.now()}-${Math.random()}`
   for (let failures = 0; ; failures++) {
     const startedAt = Date.now()
+    const id = await $.session.id()
     try {
-      await watch($, runner)
+      await watch($, runner, id)
     } catch {
       // Started again below.
+    }
+    // Ended for another discussion, not failed.
+    if (id !== (await $.session.id())) {
+      failures = -1
+      continue
     }
     // A watcher that ran a while had not failed: its restart is quick again.
     if (Date.now() - startedAt > 120_000) failures = 0
@@ -267,14 +312,19 @@ async function supervise($: EngineInterface) {
 }
 
 // Runs the watcher once and folds each line it prints into `wide`.
-async function watch($: EngineInterface, runner: string) {
-  const watcher = $.process.spawn({ argv: ['python3', '-I', `${$.plugin.root}/scripts/conso-watch.py`] })
+async function watch($: EngineInterface, runner: string, id: string) {
+  const watcher = $.process.spawn({
+    argv: ['python3', '-I', `${$.plugin.root}/scripts/conso-watch.py`, '--session', id],
+  })
+  running = watcher as unknown as typeof running
   let pending = ''
 
   await update($, wide, w => ({ ...w, isRunning: true, runner }))
   try {
     for await (const piece of watcher) {
       if (piece.stream !== 'stdout') continue
+      // It counts a discussion that /clear ended: another takes its place.
+      if (id !== (await $.session.id())) break
       const lines = (pending + piece.text).split('\n')
       pending = lines.pop() ?? ''
       for (const line of lines) {
@@ -284,7 +334,20 @@ async function watch($: EngineInterface, runner: string) {
         } catch {
           continue
         }
-        if (reading.t === 'local') {
+        if (reading.t === 'hello') {
+          enginePath = typeof reading.engine === 'string' ? reading.engine : null
+        } else if (reading.t === 'session') {
+          // The whole discussion, from before a restart too. Behind this
+          // session's own count for the moment a response takes to be written.
+          const whole: Totals = {
+            input: Number(reading.input) || 0,
+            output: Number(reading.output) || 0,
+            cacheRead: Number(reading.cacheRead) || 0,
+            cacheWrite: Number(reading.cacheWrite) || 0,
+            requests: Number(reading.requests) || 0,
+          }
+          await update($, totals, t => (sumTokens(whole) > sumTokens(t) ? whole : t))
+        } else if (reading.t === 'local') {
           await update($, wide, w => ({
             ...w,
             localTotal: Number(reading.total) || 0,
@@ -347,12 +410,29 @@ export const register: Register = on => {
     await refresh($)
     await update($, live, () => ({ estimate: 0, rate: 0, streams: 0 }))
     await update($, wide, () => IDLE_WIDE)
-    void supervise($).catch(() => undefined)
+    if (!isSupervised) {
+      isSupervised = true
+      void supervise($).catch(() => {
+        isSupervised = false
+      })
+    }
 
     tick?.cancel()
     // Keeps the reset countdowns current between turns, and turns a window
     // over to zero within seconds of its reset.
     tick = $.clock.every(5_000, () => void update($, now, () => Date.now()))
+
+    return next(e)
+  })
+
+  // After /clear another discussion begins, with no `session.start`.
+  on('classic.SessionStart', async ($, e, next) => {
+    if (e.source === 'clear') {
+      await update($, totals, () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 }))
+      anchors.clear()
+      await refresh($)
+      void running?.return().catch(() => undefined)
+    }
 
     return next(e)
   })
@@ -366,20 +446,22 @@ export const register: Register = on => {
 
   on('turn.step', async function* ($, e, next) {
     const id = `${e.agentId ?? 'main'}:${e.turnId}:${e.index}`
-    const stream: Stream = { chars: 0, startedAt: Date.now() }
+    const stream: Stream = { chars: 0, startedAt: 0 }
     streams.set(id, stream)
     frame($, true)
 
     try {
       for await (const chunk of next(e)) {
         if (chunk.kind === 'text' || chunk.kind === 'thinking') {
-          stream.chars += chunk.text.length
+          grow(stream, chunk.text)
           frame($)
         } else if (chunk.kind === 'input') {
-          stream.chars += chunk.json.length
+          grow(stream, chunk.json)
           frame($)
         } else if (chunk.kind === 'stop' && chunk.usage) {
           const u = chunk.usage
+          // Counted for good now: its estimate must not add to it.
+          stream.chars = 0
           void update($, totals, (t: Totals) => ({
             input: t.input + u.input_tokens,
             output: t.output + u.output_tokens,
@@ -397,8 +479,10 @@ export const register: Register = on => {
   })
 
   on('session.measure', async ($, e, next) => {
-    await update($, snapshot, () => toSnapshot(e))
-    await update($, now, () => Date.now())
+    const at = Date.now()
+    await update($, snapshot, () => toSnapshot(e, e.rateLimits.length > 0 ? at : undefined))
+    await update($, now, () => at)
+    await share($, e.rateLimits, at).catch(() => undefined)
     await calibrate($, e.rateLimits)
 
     return next(e)
@@ -421,11 +505,12 @@ export const register: Register = on => {
     const parts = { ...t, output: t.output + l.estimate }
     const total = sumTokens(parts)
     const pcRate = w.localTotal + l.rate
-    const isStale = w.accountError !== null || (w.accountAt !== null && at - w.accountAt > STALE_MS)
-    const limits = (w.accountLimits ?? snap?.limits ?? [])
+    const latest = latestLimits(snap, w)
+    const isStale = latest.at !== null && at - latest.at > STALE_MS
+    const limits = latest.limits
       .map(lim => current(lim, at))
       // The two windows everyone has, and a model's own week once it bites.
-      .filter(lim => lim.kind === 'five_hour' || lim.kind === 'seven_day' || (lim.kind.startsWith('seven_day_') && lim.percentUsed >= 50))
+      .filter(lim => lim.kind === 'five_hour' || lim.kind === 'seven_day' || (/^(seven_day_|weekly_)/.test(lim.kind) && lim.percentUsed >= 50))
 
     // A donut on the desktop; on the terminal, a glyph filled by quarters.
     const donut = (segments: Segment[], percent: number, alt: string) =>
@@ -471,9 +556,9 @@ export const register: Register = on => {
           const reset = lim.isReset ? 'remis à zéro' : lim.resetsAt ? `↻ ${fmtReset(lim.resetsAt, at)}` : ''
           return stat(
             lim.kind,
-            donut([gauge(lim.percentUsed, lim.kind)], lim.percentUsed, `${lim.percentUsed} %`),
-            [SHORT_LABELS[lim.kind] ?? LABELS[lim.kind] ?? lim.kind, reset].filter(Boolean).join(' · '),
-            `${lim.percentUsed} %`,
+            donut([gauge(lim.percentUsed, lim.kind)], lim.percentUsed, pct(lim.percentUsed)),
+            [SHORT_LABELS[lim.kind] ?? labelOf(lim), reset].filter(Boolean).join(' · '),
+            pct(lim.percentUsed),
             figures ? `${short(figures.left)} restants` : '',
           )
         })}
@@ -489,8 +574,8 @@ export const register: Register = on => {
 
         <Box flexGrow={1} flexDirection="row" justifyContent="flex-end" alignItems="center" gap={2}>
           {isStale ? (
-            <Text size="caption" color="warning">
-              ● compte en attente
+            <Text size="caption" dimColor>
+              limites {ago(at - (latest.at ?? at))}
             </Text>
           ) : pcRate >= 1 ? (
             <Text size="caption" dimColor tabular>
@@ -522,9 +607,9 @@ export const register: Register = on => {
     const pcTotal = w.localTotal + l.rate
     const pcOutput = w.localOutput + l.rate
     const pcSessions = Math.max(w.localSessions, isStreaming ? 1 : 0)
-    // The account's own reading is the fresher one and counts every client.
-    const limits = (w.accountLimits ?? snap?.limits ?? []).map(lim => current(lim, at))
-    const isStale = w.accountError !== null || (w.accountAt !== null && at - w.accountAt > STALE_MS)
+    const latest = latestLimits(snap, w)
+    const limits = latest.limits.map(lim => current(lim, at))
+    const isStale = latest.at !== null && at - latest.at > STALE_MS
     const perFive = calib.five_hour?.perPercent
     // The account's rate cannot be under this machine's over the same span.
     const accountRate =
@@ -576,18 +661,18 @@ export const register: Register = on => {
       const reset = lim.isReset ? 'remis à zéro, nouveau relevé…' : lim.resetsAt ? `↻ dans ${fmtReset(lim.resetsAt, at)}` : ''
       return (
         <Box key={lim.kind} flexDirection="row" alignItems="center" gap={2} marginBottom={1}>
-          {donut([gauge(lim.percentUsed, lim.kind)], lim.percentUsed, 36, `${lim.percentUsed} %`)}
+          {donut([gauge(lim.percentUsed, lim.kind)], lim.percentUsed, 36, pct(lim.percentUsed))}
           <Box flexDirection="column" flexGrow={1}>
             <Box flexDirection="row" justifyContent="space-between" gap={1}>
               <Text size="footnote" weight="medium">
-                {LABELS[lim.kind] ?? lim.kind}
+                {labelOf(lim)}
               </Text>
               <Text size="caption" dimColor tabular>
                 {reset}
               </Text>
             </Box>
             <Text size="footnote" tabular>
-              <Text weight="semibold">{lim.percentUsed} %</Text>
+              <Text weight="semibold">{pct(lim.percentUsed)}</Text>
               <Text dimColor>
                 {figures
                   ? ` · ≈ ${short(figures.used)} / ${short(figures.capacity)} · reste ${short(figures.left)}`
@@ -654,20 +739,16 @@ export const register: Register = on => {
         {limits.length > 0 &&
           section(
             "Limites d'abonnement",
-            w.accountAt !== null ? (
+            latest.at !== null ? (
               <Text size="caption" color={isStale ? 'warning' : 'inactive'}>
-                {isStale ? '● ' : ''}relevé {ago(at - w.accountAt)}
+                {isStale ? '● ' : ''}relevé {ago(at - latest.at)}
               </Text>
             ) : null,
             <Box flexDirection="column">
               {limits.map(limitRow)}
               {isStale && (
                 <Text size="caption" color="warning">
-                  {w.accountError === 'http-429'
-                    ? "L'API du compte est saturée : chiffres du dernier relevé, nouvel essai automatique."
-                    : w.accountError
-                      ? `Relevé du compte en échec (${w.accountError}) : chiffres du dernier relevé, nouvel essai automatique.`
-                      : 'Relevé du compte en retard : nouvel essai automatique.'}
+                  Aucune réponse de Claude ici depuis ce relevé : il se met à jour à la prochaine.
                 </Text>
               )}
               <Text size="caption" dimColor>
@@ -758,9 +839,7 @@ export const register: Register = on => {
               ),
             )}
             <Text size="caption" dimColor>
-              {w.accountError
-                ? 'mesure du compte indisponible pour le moment'
-                : perFive === undefined
+              {perFive === undefined
                   ? 'en attente du calibrage de la fenêtre 5 h'
                   : w.accountSlope === null
                     ? 'premières mesures : il faut 5 min de relevés'

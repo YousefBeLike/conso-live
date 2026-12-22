@@ -1,7 +1,9 @@
-export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
+export type Limit = { kind: string; percentUsed: number; resetsAt?: string; label?: string }
 
 export type Snapshot = {
   limits: Limit[]
+  // When the limits came with a response (ms); absent before the first.
+  limitsAt?: number
   contextTokens?: number
   contextWindow: number
   contextPercent?: number
@@ -36,8 +38,8 @@ export type Wide = {
   localSessions: number
   // This machine's tokens since each limit window opened, live.
   windows: Record<string, { total: number; output: number }>
-  // Every limit window as the account reported it a minute ago at most,
-  // every client of the account counted; null before the first reading.
+  // Every limit window as last read, by any session of this machine or from
+  // the account, every client of the account counted; null before the first reading.
   accountLimits: Limit[] | null
   // When the account was last read (ms), the limits above with it.
   accountAt: number | null
@@ -46,7 +48,7 @@ export type Wide = {
   // readings.
   accountSlope: number | null
   localSpanRate: number | null
-  // Why the last reading of the account failed; the limits are then stale.
+  // Why the endpoint's last answer failed; `accountAt` says how old the limits are.
   accountError: string | null
   isRunning: boolean
   // The watcher now running, so one that ended late cannot mark it stopped.

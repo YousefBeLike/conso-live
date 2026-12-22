@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<title>Conso live</title>
+<style>
+  :root { color-scheme: light dark; --ink: var(--color-text-primary, light-dark(#1f1e1d, #f5f4ef)); --soft: var(--color-text-secondary, light-dark(#6b6a65, #a8a69e)); --track: light-dark(#0000001a, #ffffff24); }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: transparent; color: var(--ink); font: 13px/1.35 var(--font-sans, system-ui, sans-serif); font-variant-numeric: tabular-nums; }
+  main { padding: 6px 2px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; }
+  .item { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .item p { margin: 0; white-space: nowrap; }
+  .value { font-weight: 600; }
+  .soft { color: var(--soft); font-size: 12px; }
+  svg { flex: none; transform: rotate(-90deg); }
+  circle { fill: none; stroke-width: 4; }
+  .track { stroke: var(--track); }
+  .fill { transition: stroke-dashoffset 400ms cubic-bezier(.23, 1, .32, 1); }
+  .end { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+  button { font: inherit; font-size: 12px; color: var(--soft); background: none; border: 0; border-radius: 6px; padding: 4px 6px; cursor: pointer; }
+  button:hover { color: var(--ink); background: var(--track); }
+  button:focus-visible { outline: 2px solid #6A9BCC; outline-offset: 1px; }
+  table { width: 100%; margin-top: 12px; border-collapse: collapse; }
+  th { font-weight: 400; text-align: left; color: var(--soft); }
+  th, td { padding: 5px 0; }
+  td { text-align: right; padding-left: 16px; }
+  tr + tr > * { border-top: 1px solid var(--track); }
+  [hidden] { display: none !important; }
+  @media (prefers-reduced-motion: reduce) { .fill { transition: none; } }
+</style>
+<main>
+  <div class="row">
+    <div class="row" id="limits"></div>
+    <div class="end">
+      <span class="soft" id="status">lecture en cours</span>
+      <button id="side" hidden>Garder à côté</button>
+      <button id="more" aria-expanded="false" aria-controls="details">Détails</button>
+    </div>
+  </div>
+  <table id="details" hidden></table>
+</main>
+<script>
+'use strict'
+const HUES = { five_hour: '#D97757', seven_day: '#6A9BCC', seven_day_opus: '#9C8AD1', seven_day_sonnet: '#5FA8A0' }
+const NAMES = { five_hour: '5 h', seven_day: 'Semaine', seven_day_opus: 'Semaine Opus', seven_day_sonnet: 'Semaine Sonnet', extra_usage: 'Crédits supplémentaires' }
+const RING = 2 * Math.PI * 8
+const STALE_S = 600
+const $ = id => document.getElementById(id)
+const el = (tag, className, text) => {
+  const node = document.createElement(tag)
+  if (className) node.className = className
+  if (text !== undefined) node.textContent = text
+  return node
+}
+const full = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '\u202f')
+const comma = n => String(n).replace('.', ',')
+const short = n => n >= 1e9 ? `${comma((n / 1e9).toFixed(2))} Md` : n >= 1e6 ? `${comma((n / 1e6).toFixed(2))} M` : n >= 1e4 ? `${Math.round(n / 1e3)} k` : full(n)
+const pct = n => `${comma(Math.round(n * 10) / 10)} %`
+const span = s => {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60)
+  return d > 0 ? `${d} j ${h} h` : h > 0 ? `${h} h ${m} min` : `${m} min`
+}
+const hue = (percent, kind) => percent >= 90 ? '#D9534F' : percent >= 75 ? '#D4A23B' : HUES[kind] ?? '#9C8AD1'
+const nameOf = limit => limit.label ?? NAMES[limit.kind] ?? limit.kind
+
+let reading = null     // the last one received
+let readAt = 0         // when, by this page's clock
+let isLost = false     // the server stopped answering
+const shown = new Map() // figure -> the value on screen, on its way to the real one
+const items = new Map() // limit -> its elements
+
+// Moves the figure on screen towards the real one, frame by frame.
+const glide = (key, target) => {
+  const from = shown.get(key)
+  const next = from === undefined || Math.abs(target - from) < 1 ? target : from + (target - from) * 0.12
+  shown.set(key, next)
+  return next
+}
+
+const set = (node, text) => { if (node.textContent !== text) node.textContent = text }
+
+function itemOf(limit) {
+  let item = items.get(limit.kind)
+  if (!item) {
+    const box = el('div', 'item')
+    box.innerHTML = `<svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle class="track" cx="10" cy="10" r="8"/><circle class="fill" cx="10" cy="10" r="8" stroke-dasharray="${RING}" stroke-dashoffset="${RING}"/></svg>`
+    const text = el('div'), top = el('p'), name = el('span', 'soft', `${nameOf(limit)} `), value = el('span', 'value'), under = el('p', 'soft')
+    top.append(name, value)
+    text.append(top, under)
+    box.append(text)
+    $('limits').append(box)
+    item = { box, value, under, fill: box.querySelector('.fill') }
+    items.set(limit.kind, item)
+  }
+  return item
+}
+
+function draw() {
+  if (!reading) return
+  const now = reading.now + (Date.now() - readAt) / 1000
+  const main = reading.limits.filter(l => ['five_hour', 'seven_day'].includes(l.kind) || l.percent >= 50)
+  for (const [kind, item] of items) {
+    if (!main.some(l => l.kind === kind)) { item.box.remove(); items.delete(kind) }
+  }
+  for (const limit of main) {
+    const isOver = limit.resetsAt && limit.resetsAt <= now
+    const percent = isOver ? 0 : limit.percent
+    const item = itemOf(limit)
+    set(item.value, pct(percent))
+    const left = limit.left === undefined ? null : isOver ? limit.capacity : glide(limit.kind, limit.left)
+    set(item.under, [left === null ? null : `≈ ${short(left)} restants`, limit.resetsAt && !isOver ? span(limit.resetsAt - now) : 'remise à zéro'].filter(Boolean).join(' · '))
+    item.fill.style.stroke = hue(percent, limit.kind)
+    item.fill.style.strokeDashoffset = RING * (1 - Math.min(100, percent) / 100)
+  }
+  const age = reading.at ? now - reading.at : null
+  const rate = glide('rate', reading.rate)
+  set($('status'), isLost ? 'extension arrêtée'
+    : reading.limits.length === 0 ? 'limites pas encore connues'
+    : age > STALE_S ? `limites relevées il y a ${span(age)}`
+    : rate >= 1 ? `Claude Code ${full(rate)} tok/s` : '')
+  if (!$('details').hidden) drawDetails(now, age, rate)
+}
+
+function drawDetails(now, age, rate) {
+  const rows = reading.limits.map(l => {
+    const isOver = l.resetsAt && l.resetsAt <= now
+    const used = l.capacity === undefined ? '' : `≈ ${short(isOver ? 0 : l.used)} sur ${short(l.capacity)} tokens`
+    return [nameOf(l), pct(isOver ? 0 : l.percent), used]
+  })
+  rows.push(['Claude Code sur ce PC', `${full(rate)} tok/s`, `${reading.sessions} session${reading.sessions > 1 ? 's' : ''} active${reading.sessions > 1 ? 's' : ''}`])
+  rows.push(['Compte entier', reading.accountRate === null ? 'en mesure' : `≈ ${full(reading.accountRate)} tok/s`, 'discussions comprises'])
+  if (age !== null) rows.push(['Limites relevées', `il y a ${span(age)}`, ''])
+  const table = $('details')
+  while (table.rows.length > rows.length) table.deleteRow(-1)
+  rows.forEach((cells, i) => {
+    const row = table.rows[i] ?? table.insertRow()
+    if (!row.cells.length) row.append(el('th'), el('td'), el('td', 'soft'))
+    row.cells[0].scope = 'row'
+    cells.forEach((text, j) => set(row.cells[j], text))
+  })
+}
+
+// The host's channel: JSON-RPC over postMessage, as MCP Apps define it.
+const waiting = new Map()
+let lastId = 0
+const post = message => parent.postMessage({ jsonrpc: '2.0', ...message }, '*')
+const request = (method, params) => new Promise((resolve, reject) => {
+  const id = ++lastId
+  const timer = setTimeout(() => { waiting.delete(id); reject(new Error('timeout')) }, 15000)
+  waiting.set(id, { resolve, reject, timer })
+  post({ id, method, params })
+})
+
+function take(result) {
+  if (!result?.structuredContent?.limits) return
+  reading = result.structuredContent
+  readAt = Date.now()
+  isLost = false
+}
+
+function applyContext(context) {
+  if (!context) return
+  if (context.theme) document.documentElement.style.colorScheme = context.theme
+  for (const [name, value] of Object.entries(context.styles?.variables ?? {})) {
+    if (value) document.documentElement.style.setProperty(name, value)
+  }
+  if (context.styles?.css?.fonts && !$('fonts')) {
+    const style = el('style', '', context.styles.css.fonts)
+    style.id = 'fonts'
+    document.head.append(style)
+  }
+  if (context.availableDisplayModes) sideMode = ['pip', 'fullscreen'].find(m => context.availableDisplayModes.includes(m)) ?? null
+  if (context.displayMode) mode = context.displayMode
+  $('side').hidden = !sideMode
+  set($('side'), mode === 'inline' ? (sideMode === 'pip' ? 'Garder à côté' : 'Agrandir') : 'Remettre dans la discussion')
+}
+let sideMode = null
+let mode = 'inline'
+let isClosed = false
+
+addEventListener('message', event => {
+  if (event.source !== parent) return
+  const message = event.data
+  if (message?.jsonrpc !== '2.0') return
+  if (message.method === undefined) {
+    const call = waiting.get(message.id)
+    if (!call) return
+    waiting.delete(message.id)
+    clearTimeout(call.timer)
+    message.error ? call.reject(new Error(message.error.message)) : call.resolve(message.result)
+  } else if (message.method === 'ui/notifications/tool-result') take(message.params)
+  else if (message.method === 'ui/notifications/host-context-changed') applyContext(message.params)
+  else if (message.method === 'ui/resource-teardown') { isClosed = true; post({ id: message.id, result: {} }) }
+  else if (message.id !== undefined) post(message.method === 'ping' ? { id: message.id, result: {} } : { id: message.id, error: { code: -32601, message: 'Method not found' } })
+})
+
+$('more').onclick = () => {
+  const isOpen = $('details').hidden
+  $('details').hidden = !isOpen
+  $('more').setAttribute('aria-expanded', String(isOpen))
+  draw()
+}
+$('side').onclick = async () => {
+  try {
+    const result = await request('ui/request-display-mode', { mode: mode === 'inline' ? sideMode : 'inline' })
+    applyContext({ displayMode: result.mode })
+  } catch { $('side').hidden = true }
+}
+
+async function follow() {
+  let failures = 0
+  while (!isClosed) {
+    // An old widget scrolled away or in a hidden window asks nothing.
+    if (document.visibilityState === 'visible' && isSeen) {
+      try {
+        take(await request('tools/call', { name: 'conso_reading', arguments: {} }))
+        failures = 0
+      } catch {
+        isLost = ++failures >= 3
+      }
+    }
+    await new Promise(done => setTimeout(done, Math.min(30000, 1000 * 2 ** failures)))
+  }
+}
+let isSeen = true
+new IntersectionObserver(entries => { isSeen = entries.at(-1).isIntersecting }).observe(document.querySelector('main'))
+
+async function start() {
+  const host = await request('ui/initialize', {
+    protocolVersion: '2026-01-26',
+    appInfo: { name: 'conso-live', version: '0.8.0' },
+    appCapabilities: { availableDisplayModes: ['inline', 'pip', 'fullscreen'] },
+  })
+  applyContext(host.hostContext)
+  post({ method: 'ui/notifications/initialized' })
+  new ResizeObserver(() => {
+    const box = document.querySelector('main').getBoundingClientRect()
+    post({ method: 'ui/notifications/size-changed', params: { width: Math.ceil(box.width), height: Math.ceil(box.height) } })
+  }).observe(document.querySelector('main'))
+  setInterval(() => { if (isSeen) draw() }, 50)
+  follow()
+}
+start().catch(() => set($('status'), 'Claude ne répond pas au widget'))
+</script>
+</html>
